@@ -5,7 +5,7 @@ export default defineEventHandler(async (event: H3Event) => {
     CG_URL: configUrl,
     CG_KEY: apiKey,
     CG_IS_DEMO_API_KEY: isDemoApiKey,
-  } = useRuntimeConfig().public;
+  } = useRuntimeConfig(event);
 
   const {endpoint, params} = await readBody(event);
 
