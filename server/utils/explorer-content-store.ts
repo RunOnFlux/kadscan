@@ -1,7 +1,8 @@
 // Poller, disk cache and process-wide store for the Hosted-by-Flux explorer content feed.
 // Read-only toward the feed: one GET every five minutes, last good snapshot kept on failure.
 // Imports between server files carry an explicit `.ts` so `node --test` can resolve them.
-import { mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises'
+import { constants } from 'node:fs'
+import { open, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, join } from 'node:path'
 import {
   EMPTY_CONTENT,
@@ -35,7 +36,7 @@ type StoreOptions = ContentConfig & {
 const describe = (err: unknown): string => (err instanceof Error ? err.message : String(err))
 
 // Returns null when the feature is off or misconfigured. Never throws, never logs the URL (it may carry a token).
-export function readConfig(env: Record<string, string | undefined>): ContentConfig | null {
+export function readExplorerContentConfig(env: Record<string, string | undefined>): ContentConfig | null {
   if (env.HOSTED_BY_FLUX !== 'true') return null
   const reject = (reason: string): null => {
     console.warn(`${LOG} disabled: ${reason}`)
@@ -82,7 +83,22 @@ async function readCapped(res: Response, controller: AbortController): Promise<s
   return new TextDecoder().decode(joined)
 }
 
-export function createStore(opts: StoreOptions): ContentStore {
+// Reads a regular file of at most MAX_CACHE_BYTES. O_NONBLOCK keeps a FIFO at the path from blocking the open,
+// and the size is enforced on the bytes actually read rather than on a separate stat.
+async function readCacheFile(path: string): Promise<string> {
+  const handle = await open(path, constants.O_RDONLY | constants.O_NONBLOCK)
+  try {
+    if (!(await handle.stat()).isFile()) throw new Error('cache path is not a regular file')
+    const buf = Buffer.alloc(MAX_CACHE_BYTES + 1)
+    const { bytesRead } = await handle.read(buf, 0, buf.length, 0)
+    if (bytesRead > MAX_CACHE_BYTES) throw new Error('cache file too large')
+    return buf.toString('utf8', 0, bytesRead)
+  } finally {
+    await handle.close()
+  }
+}
+
+export function createExplorerContentStore(opts: StoreOptions): ContentStore {
   const fetchImpl = opts.fetchImpl ?? fetch
   const now = opts.now ?? (() => new Date())
   let snapshot: Snapshot | null = null
@@ -114,8 +130,7 @@ export function createStore(opts: StoreOptions): ContentStore {
     const dir = dirname(opts.cachePath)
     const temp = join(dir, `.${basename(opts.cachePath)}.${process.pid}.${Date.now()}.tmp`)
     try {
-      await mkdir(dir, { recursive: true })
-      await writeFile(temp, JSON.stringify({ fetchedAt, body }), { mode: 0o600 })
+      await writeFile(temp, JSON.stringify({ endpoint: opts.url, fetchedAt, body }), { mode: 0o600 })
       await rename(temp, opts.cachePath)
       if (cacheWriteFailing) console.info(`${LOG} cache writes recovered`)
       cacheWriteFailing = false
@@ -162,11 +177,12 @@ export function createStore(opts: StoreOptions): ContentStore {
     async loadCache() {
       if (!opts.cachePath) return
       try {
-        const info = await stat(opts.cachePath)
-        if (info.size > MAX_CACHE_BYTES) throw new Error('cache file too large')
-        const saved: unknown = JSON.parse(await readFile(opts.cachePath, 'utf8'))
+        const text = await readCacheFile(opts.cachePath)
+        const saved: unknown = JSON.parse(text)
         if (typeof saved !== 'object' || saved === null) throw new Error('cache file is not an object')
-        const { fetchedAt, body } = saved as { fetchedAt?: unknown; body?: unknown }
+        const { endpoint, fetchedAt, body } = saved as { endpoint?: unknown; fetchedAt?: unknown; body?: unknown }
+        // A cache written for another endpoint is dropped. Files without the field (hand-made) are still validated below.
+        if (endpoint !== undefined && endpoint !== opts.url) throw new Error('cache file belongs to a different endpoint')
         if (typeof fetchedAt !== 'string' || typeof body !== 'string') throw new Error('cache file has no fetchedAt/body')
         const fetchedMs = Date.parse(fetchedAt)
         if (Number.isNaN(fetchedMs)) throw new Error('cache fetchedAt is not a date')
@@ -178,7 +194,10 @@ export function createStore(opts: StoreOptions): ContentStore {
         if (snapshot && Date.parse(snapshot.fetchedAt) >= restored) return
         snapshot = { ...parsed, fetchedAt: new Date(restored).toISOString() }
       } catch (err) {
-        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return
+        if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+          console.info(`${LOG} no cache file yet, starting empty`)
+          return
+        }
         console.warn(`${LOG} ignoring cache file: ${describe(err)}`)
       }
     },
