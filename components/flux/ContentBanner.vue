@@ -2,7 +2,7 @@
 import type { Campaign } from '~/server/utils/explorer-content'
 
 defineProps<{
-  campaign: Campaign
+  campaign: Campaign | null
   variant: 'home' | 'page'
 }>()
 
@@ -17,6 +17,7 @@ onMounted(() => {
 
 <template>
   <aside
+    v-if="campaign"
     aria-label="Sponsored"
     :class="variant === 'home' ? 'min-w-0 -mt-2 lg:mt-0 lg:ml-10 lg:w-[420px] lg:self-center' : 'min-w-0'"
   >
