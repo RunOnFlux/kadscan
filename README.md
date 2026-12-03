@@ -77,7 +77,7 @@ Some settings are read by `nuxt.config.ts` while building, so they are baked int
 | --- | --- |
 | `KADINDEXER_MAINNET_API_URL`, `KADINDEXER_MAINNET_API_KEY` | Mainnet indexer GraphQL endpoint and API key |
 | `KADINDEXER_TESTNET_API_URL`, `KADINDEXER_TESTNET_API_KEY` | Testnet indexer GraphQL endpoint and API key |
-| `CG_KEY`, `CG_IS_DEMO_API_KEY`, `CG_URL` | CoinGecko API key, whether it is a demo key, and base URL |
+| `CG_KEY`, `CG_IS_DEMO_API_KEY`, `CG_URL` | CoinGecko API key, whether it is a demo key, and base URL. Server-only: they are never sent to the browser. With no `CG_URL`, a Pro key goes to `pro-api.coingecko.com` and a demo key or no key to `api.coingecko.com` |
 
 Build arguments end up in the image build history and in the built output, so keep images built with keys private.
 
@@ -86,6 +86,18 @@ docker build \
   --build-arg KADINDEXER_MAINNET_API_URL=https://indexer.example.com/graphql \
   -t kadscan .
 ```
+
+## CoinGecko proxy
+
+The browser never calls CoinGecko directly: it posts to `/api/coingecko`, and the server makes the call. The proxy accepts only the requests Kadscan itself makes (`coins/kadena`, `coins/kadena/market_chart` and `coins/kadena/market_chart/range`, in US dollars) and answers anything else with `400`.
+
+Answers are cached in memory, per endpoint and parameters: 60 seconds for `coins/kadena` and 10 minutes for charts, with at most 200 entries. Concurrent requests for the same data share one upstream call. If CoinGecko fails or rate-limits the server (`429`), the proxy honours `Retry-After` and keeps serving the last good answer for up to 24 hours. If there is no such answer for `coins/kadena`, it builds the price, 24-hour change and market cap from the ZelCore rates document instead. Charts have no such fallback; the pages already try Binance first.
+
+This variable is read at runtime, so set it on the container:
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `ZELCORE_RATES_URL` | no | Rates document used as the `coins/kadena` fallback. Defaults to `https://viprates.zelcore.io/v2/rates`. |
 
 ## Hosted by Flux content
 

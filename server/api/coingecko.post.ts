@@ -1,65 +1,50 @@
-import {H3Event} from 'h3';
+import { H3Event, isError } from 'h3';
+import {
+  coinGeckoTarget,
+  createCoinGeckoProxy,
+  DEFAULT_RATES_URL,
+  ProxyError,
+  validateRequest,
+  type CoinGeckoProxy,
+} from '../utils/coingecko-proxy.ts';
+
+// One proxy (and so one cache) per server process.
+let proxy: CoinGeckoProxy | null = null;
+
+// ZELCORE_RATES_URL is read at runtime, like the Hosted-by-Flux settings. A bad value falls back to the public default.
+function ratesUrl(): string {
+  const raw = process.env.ZELCORE_RATES_URL;
+  if (!raw) return DEFAULT_RATES_URL;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol === 'https:' || parsed.protocol === 'http:') return raw;
+  } catch {
+    // fall through
+  }
+  console.warn('[coingecko] ZELCORE_RATES_URL is not a valid http(s) URL; using the default');
+  return DEFAULT_RATES_URL;
+}
 
 export default defineEventHandler(async (event: H3Event) => {
-  const {
-    CG_URL: configUrl,
-    CG_KEY: apiKey,
-    CG_IS_DEMO_API_KEY: isDemoApiKey,
-  } = useRuntimeConfig(event);
-
-  const {endpoint, params} = await readBody(event);
-
-  if (!endpoint) {
-    throw createError({
-      statusCode: 400,
-      statusMessage: 'Missing endpoint in request body',
-    });
-  }
-
-  const isDemo = isDemoApiKey === 'true' || isDemoApiKey === true;
-
-  // Use Pro API URL if API key is provided and it's not a demo key
-  const baseUrl = apiKey && !isDemo
-    ? (configUrl || 'https://pro-api.coingecko.com/api/v3')
-    : (configUrl || 'https://api.coingecko.com/api/v3');
-
-  const cleanBaseUrl = baseUrl.endsWith('/') ? baseUrl.slice(0, -1) : baseUrl;
-  const cleanEndpoint = endpoint.startsWith('/') ? endpoint.slice(1) : endpoint;
-
-  const fullUrl = new URL(`${cleanBaseUrl}/${cleanEndpoint}`);
-
-  if (params && Object.keys(params as object).length > 0) {
-    fullUrl.search = new URLSearchParams(params).toString();
-  }
-
-  // Prepare headers with API key if available
-  // Use the appropriate header based on whether it's a demo or pro key
-  const headers: Record<string, string> = {};
-  if (apiKey) {
-    if (isDemo) {
-      headers['x-cg-demo-api-key'] = apiKey;
-    } else {
-      headers['x-cg-pro-api-key'] = apiKey;
-    }
+  if (!proxy) {
+    proxy = createCoinGeckoProxy({ ...coinGeckoTarget(useRuntimeConfig(event)), ratesUrl: ratesUrl() });
   }
 
   try {
-    const response = await fetch(fullUrl.toString(), {
-      method: 'GET',
-      headers,
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error(`CoinGecko API Error: ${response.status} ${response.statusText}`, errorText);
-      throw new Error(`CoinGecko API responded with ${response.status} ${response.statusText}`);
+    const request = validateRequest(await readBody(event), Date.now());
+    const result = await proxy.get(request);
+    setResponseHeader(event, 'x-kadscan-cache', result.source);
+    return result.body;
+  } catch (error: unknown) {
+    if (error instanceof ProxyError) {
+      if (error.retryAfterSec) setResponseHeader(event, 'retry-after', String(error.retryAfterSec));
+      throw createError({ statusCode: error.statusCode, statusMessage: error.message });
     }
-
-    return await response.json();
-  } catch (error: any) {
+    // A malformed JSON body already carries a 400 from readBody.
+    if (isError(error)) throw error;
     throw createError({
       statusCode: 500,
       statusMessage: 'Error proxying CoinGecko request',
     });
   }
-}); 
+});
