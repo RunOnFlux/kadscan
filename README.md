@@ -65,6 +65,8 @@ $ pnpm install
 
 When working on frontend, run `pnpm web dev`. Files will be compiled, concatenated and the browser will auto update.
 
+Tests (`npm test`) need Node 22.18 or newer, because they run TypeScript files directly.
+
 ## Docker
 
 The `Dockerfile` builds Kadscan from source (`npm ci && npm run build`) and runs the resulting `.output` as the unprivileged `node` user on port 3000.
@@ -97,7 +99,7 @@ These variables are read at runtime, so set them on the container, not at build 
 | `EXPLORER_CONTENT_URL` | when on | Full `https:` URL of the feed, including the `coin` query parameter. If it is missing, not `https:`, or has no valid `coin`, the feature stays off and one line is logged. |
 | `EXPLORER_CONTENT_CACHE` | no | File path where the last good feed is saved, so content survives a restart while the feed is unreachable. The directory is not created for you; it must exist and be writable by the `node` user. |
 
-The feed is fetched at start-up and then every 5 minutes. If it cannot be fetched, pages render without the sections. Content older than 24 hours is hidden.
+The feed is fetched at start-up and then every 5 minutes. If it cannot be fetched, the last good content keeps being shown (from memory or the cache file); content older than 24 hours is hidden, and with no good content yet the sections are simply absent. Content refreshes on page load.
 
 ```bash
 docker run -d --name kadscan -p 3000:3000 \
@@ -108,4 +110,4 @@ docker run -d --name kadscan -p 3000:3000 \
   kadscan
 ```
 
-A new named volume is owned by root. Either give the `node` user (uid 1000) write access to it, or leave `EXPLORER_CONTENT_CACHE` unset.
+The image creates `/data` owned by the `node` user, so a new named volume mounted there is writable. For a bind mount or another path, make sure the directory exists and the `node` user (uid 1000) can write to it.

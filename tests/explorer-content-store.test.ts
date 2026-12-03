@@ -187,6 +187,27 @@ test('cache_round_trip', async (t) => {
   }
 })
 
+test('repeated_cache_writes_succeed_and_replace_the_file', async (t) => {
+  const warn = t.mock.method(console, 'warn', () => {})
+  const dir = await mkdtemp(join(tmpdir(), 'explorer-content-test-'))
+  try {
+    const cachePath = join(dir, 'cache.json')
+    let title = 'First'
+    const store = createExplorerContentStore({ url: URL_OK, slug: 'kda', cachePath, fetchImpl: async () => new Response(feed(title), { status: 200 }), now: () => NOW })
+    await store.refresh()
+    title = 'Second'
+    await store.refresh()
+    title = 'Third'
+    await store.refresh()
+    const saved = JSON.parse(await readFile(cachePath, 'utf8'))
+    assert.match(saved.body, /Third/)
+    assert.deepEqual(await readdir(dir), ['cache.json'], 'no temp file left behind')
+    assert.equal(warn.mock.calls.length, 0, 'no write warnings')
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
 test('cache_restores_fetched_at_so_stale_rule_applies', async (t) => {
   silence(t as never)
   const dir = await mkdtemp(join(tmpdir(), 'explorer-content-test-'))

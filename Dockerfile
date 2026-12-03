@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # ---- build stage ----
-FROM node:22.17.0-bookworm-slim AS build
+FROM node:22.23.4-bookworm-slim AS build
 WORKDIR /app
 
 # Build-time settings. nuxt.config.ts reads these while building, so they are
@@ -26,7 +26,7 @@ COPY . .
 RUN npm run build
 
 # ---- runtime stage ----
-FROM node:22.17.0-bookworm-slim AS runtime
+FROM node:22.23.4-bookworm-slim AS runtime
 ENV NODE_ENV=production \
     PORT=3000
 WORKDIR /app
@@ -36,6 +36,8 @@ COPY --from=build --chown=node:node /app/.output ./.output
 
 # Feature settings (HOSTED_BY_FLUX, EXPLORER_CONTENT_URL, EXPLORER_CONTENT_CACHE)
 # are read at runtime: pass them with `docker run -e`.
+# Writable home for EXPLORER_CONTENT_CACHE; a new named volume mounted at /data copies this ownership.
+RUN mkdir -p /data && chown node:node /data
 USER node
 EXPOSE 3000
 CMD ["node", ".output/server/index.mjs"]

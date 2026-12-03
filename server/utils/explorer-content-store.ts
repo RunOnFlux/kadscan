@@ -130,7 +130,9 @@ export function createExplorerContentStore(opts: StoreOptions): ContentStore {
     const dir = dirname(opts.cachePath)
     const temp = join(dir, `.${basename(opts.cachePath)}.${process.pid}.${Date.now()}.tmp`)
     try {
-      await writeFile(temp, JSON.stringify({ endpoint: opts.url, fetchedAt, body }), { mode: 0o600 })
+      // 'wx' refuses to follow a pre-placed symlink or reuse an existing file; a stale temp file is removed first.
+      await rm(temp, { force: true })
+      await writeFile(temp, JSON.stringify({ endpoint: opts.url, fetchedAt, body }), { mode: 0o600, flag: 'wx' })
       await rename(temp, opts.cachePath)
       if (cacheWriteFailing) console.info(`${LOG} cache writes recovered`)
       cacheWriteFailing = false
