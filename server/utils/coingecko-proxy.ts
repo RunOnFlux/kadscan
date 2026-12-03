@@ -5,14 +5,20 @@
 //
 // For an allowed request, in order:
 //   1. a fresh cached copy (60 s for coins/kadena, 10 min for charts, 24 h for a range day already over);
-//   2. a usable older copy (up to 15 min for coins/kadena, 24 h for charts), answered at once while one
-//      background refresh runs (stale-while-revalidate);
-//   3. with no usable copy, one upstream call per key (single-flight, 3 s timeout), unless the circuit
-//      breaker is open after a failure (30 s, doubling up to 5 min, or a longer 429 Retry-After; one
-//      breaker for all endpoints, since they share a host and an API key);
-//   4. for coins/kadena only, a CoinGecko-shaped subset built from the ZelCore rates document, if it is
-//      not frozen (2 s timeout, started 1 s into step 3 so the total stays within 3 s);
+//   2. a usable older copy (coins/kadena: data up to 15 min old by CoinGecko's last_updated; charts:
+//      24 h), answered at once while one background refresh runs (stale-while-revalidate);
+//   3. with no usable copy, one upstream call per key (single-flight, 3 s timeout). Two circuit
+//      breakers, one for coins/kadena and one for charts, so chart traffic never blocks the live price.
+//      A breaker trips only on a network error, a timeout, a 5xx or a 429 (30 s, doubling up to 5 min,
+//      or a longer Retry-After). While it is open nothing is called; once it expires, one probe runs in
+//      the background and requests are answered at once from steps 4 and 5 until a call succeeds;
+//   4. for coins/kadena only, a CoinGecko-shaped subset built from the ZelCore rates document, if its
+//      price is not frozen. On a healthy breaker it is started 1 s into the CoinGecko call, and
+//      whichever usable answer comes first is returned;
 //   5. otherwise 503.
+// A 200 with an unusable body, or a 4xx other than 429, is a per-key negative result: that key is not
+// asked again for 10 min, the old copy (if any) is kept, and no breaker counts it. Clients choose the
+// key, so letting them trip a breaker would be a denial of service.
 // Every answer carries `asOf` (ISO time of the upstream data) and `source` as extra top-level fields.
 
 const LOG = '[coingecko]'
@@ -30,6 +36,10 @@ export const BREAKER_MAX_MS = 5 * 60_000
 export const DEFAULT_RETRY_AFTER_MS = 60_000
 export const MAX_RETRY_AFTER_MS = 15 * 60_000
 export const UPSTREAM_TIMEOUT_MS = 3_000
+// How long CoinGecko has before the coins/kadena fallback is started alongside it.
+export const FALLBACK_DELAY_MS = 1_000
+export const NEGATIVE_TTL_MS = 10 * 60_000
+const MAX_NEGATIVE_ENTRIES = 4096
 const UPSTREAM_MAX_BYTES = 4 * 1024 * 1024
 
 export const DEFAULT_RATES_URL = 'https://viprates.zelcore.io/v2/rates'
@@ -37,13 +47,19 @@ export const RATES_TTL_MS = 60_000
 export const RATES_TIMEOUT_MS = 2_000
 export const RATES_FAILURE_HOLD_MS = 30_000
 export const RATES_MAX_BYTES = 512 * 1024
-// The rates document has no update time, so a Kadena price that has not changed for this long is
-// treated as frozen and not served.
-export const RATES_FROZEN_AFTER_MS = 60 * 60_000
+// The rates document has no update time, so a Kadena price that has not changed for this long since it
+// was first seen is treated as frozen and not served. Same cap as the live CoinGecko price; the real
+// Kadena USD price moves far more often than that.
+// Accepted gap: "first seen" starts when this process first reads the document, so a price that was
+// already frozen at startup can be served for up to 15 min after a restart (rates-api frozen, CoinGecko
+// failing and a fresh process, all at once). The real fix is an update time in the rates document.
+export const RATES_FROZEN_AFTER_MS = 15 * 60_000
 
 const DAY_SEC = 86_400
-// Earliest day a range request may ask for (2019-01-01 UTC); KDA trading started in late 2019.
-const RANGE_MIN_SEC = 1_546_300_800
+// Earliest day a range request may ask for: 2019-11-05 UTC, KDA's first trading day. CoinGecko has no
+// Kadena price before it. (The free API cannot answer days=max, so this is a known date rather than
+// a lookup; an empty day after it is a negative result and cannot trip a breaker.)
+export const RANGE_MIN_SEC = 1_572_912_000
 
 export type Endpoint = 'coins/kadena' | 'coins/kadena/market_chart' | 'coins/kadena/market_chart/range'
 
@@ -187,12 +203,15 @@ async function readCapped(res: Response, controller: AbortController, maxBytes: 
     if (total > maxBytes) {
       controller.abort()
       await reader.cancel().catch(() => {})
-      throw new Error(`response exceeds ${maxBytes} bytes`)
+      throw new UnusableError(`response exceeds ${maxBytes} bytes`)
     }
     chunks.push(value)
   }
   return Buffer.concat(chunks).toString('utf8')
 }
+
+// A complete answer that cannot be used: too large, not JSON, or not the expected shape.
+class UnusableError extends Error {}
 
 class UpstreamError extends Error {
   status?: number
@@ -222,7 +241,12 @@ async function fetchJson(
       await res.body?.cancel().catch(() => {})
       throw new UpstreamError(`HTTP status ${res.status}`, res.status, res.headers.get('retry-after'))
     }
-    return JSON.parse(await readCapped(res, controller, init.maxBytes))
+    const text = await readCapped(res, controller, init.maxBytes)
+    try {
+      return JSON.parse(text)
+    } catch {
+      throw new UnusableError('response is not JSON')
+    }
   } finally {
     clearTimeout(timer)
   }
@@ -272,8 +296,11 @@ export type ProxyOptions = {
   maxEntries?: number
 }
 
-// at: when the copy was fetched (drives TTLs); asOf: ISO time of the upstream data.
-type Entry = { body: Rec; at: number; asOf: string }
+// at: when the copy was fetched (drives TTLs); dataAt: time of the upstream data (drives the
+// coins/kadena 15-min cap); asOf: dataAt as ISO text.
+type Entry = { body: Rec; at: number; dataAt: number; asOf: string }
+
+type Breaker = { until: number; failures: number; probing: boolean }
 
 export function createCoinGeckoProxy(opts: ProxyOptions) {
   const fetchImpl = opts.fetchImpl ?? fetch
@@ -289,10 +316,14 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
   // Charts: Map iteration order is insertion order; re-inserting on access keeps the oldest-used first.
   const charts = new Map<string, Entry>()
   const inFlight = new Map<string, Promise<Entry>>()
+  // Per-key negative results (unusable 200, 4xx other than 429): key -> not asked again until.
+  const negative = new Map<string, number>()
   let chartCalls = 0
 
-  // One circuit breaker for the CoinGecko host: a hang or outage affects every endpoint alike.
-  const breaker = { until: 0, failures: 0 }
+  // Separate breakers, so chart traffic (whose keys clients choose) can never block the live price.
+  const coinBreaker: Breaker = { until: 0, failures: 0, probing: false }
+  const chartBreaker: Breaker = { until: 0, failures: 0, probing: false }
+  const breakerFor = (req: ValidRequest): Breaker => (req.endpoint === 'coins/kadena' ? coinBreaker : chartBreaker)
 
   let rates: { doc: unknown; at: number } | null = null
   let ratesInFlight: Promise<unknown> | null = null
@@ -320,7 +351,6 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
     while (charts.size > maxEntries) charts.delete(charts.keys().next().value as string)
   }
 
-
   function ttl(req: ValidRequest, e: Entry): number {
     if (req.endpoint === 'coins/kadena') return COIN_TTL_MS
     if (req.endpoint === 'coins/kadena/market_chart/range') {
@@ -331,40 +361,68 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
     return CHART_TTL_MS
   }
 
-  const staleMax = (req: ValidRequest): number => (req.endpoint === 'coins/kadena' ? COIN_STALE_MAX_MS : CHART_STALE_MAX_MS)
+  // Whether a copy may still be served. The live price counts its age from CoinGecko's own
+  // last_updated; charts from the fetch time.
+  const usable = (req: ValidRequest, e: Entry, t: number): boolean => (req.endpoint === 'coins/kadena'
+    ? t - e.dataAt < COIN_STALE_MAX_MS && t - e.at < COIN_STALE_MAX_MS
+    : t - e.at < CHART_STALE_MAX_MS)
 
-  function dataTime(req: ValidRequest, body: Rec, fetchedAt: number): string {
-    // CoinGecko stamps coins/kadena with last_updated; use it when it is sane, else the fetch time.
-    if (req.endpoint === 'coins/kadena' && typeof body.last_updated === 'string') {
-      const t = Date.parse(body.last_updated)
-      if (Number.isFinite(t) && t <= fetchedAt + 60_000) return new Date(t).toISOString()
+  function dataTime(req: ValidRequest, body: Rec, fetchedAt: number): number {
+    // CoinGecko stamps coins/kadena with market_data.last_updated (and a top-level last_updated); use
+    // it when it parses and is not in the future, else the fetch time.
+    if (req.endpoint === 'coins/kadena') {
+      const md = body.market_data as Rec
+      for (const v of [md.last_updated, body.last_updated]) {
+        const t = typeof v === 'string' ? Date.parse(v) : NaN
+        if (Number.isFinite(t) && t <= fetchedAt + 60_000) return Math.min(t, fetchedAt)
+      }
     }
-    return new Date(fetchedAt).toISOString()
+    return fetchedAt
   }
 
+  const isNegative = (req: ValidRequest, t: number): boolean => {
+    const until = negative.get(req.key)
+    if (until === undefined) return false
+    if (t < until) return true
+    negative.delete(req.key)
+    return false
+  }
+
+  function recordNegative(req: ValidRequest, err: unknown): void {
+    negative.delete(req.key)
+    negative.set(req.key, now() + NEGATIVE_TTL_MS)
+    while (negative.size > MAX_NEGATIVE_ENTRIES) negative.delete(negative.keys().next().value as string)
+    warn(`negative:${req.endpoint}`, `CoinGecko gave no usable answer (${describe(err)}); not asking for that request again for ${NEGATIVE_TTL_MS / 60_000} min`)
+  }
+
+  // Only a sign that CoinGecko itself is down or limiting us counts: network error, timeout, 5xx, 429.
+  // One failure per breaker per hold: calls already in flight when it opened do not count again.
   function recordFailure(req: ValidRequest, err: unknown): void {
+    const br = breakerFor(req)
     const status = err instanceof UpstreamError ? err.status : undefined
-    // A 4xx other than 429 is an answer about this request (for example a range CoinGecko will not
-    // serve on a free key), not a sign that CoinGecko is down; it is not cached and does not trip.
-    if (status && status >= 400 && status < 500 && status !== 429) return
-    breaker.failures++
-    let hold = breakerDelay(breaker.failures)
+    const t = now()
+    if (t < br.until) return
+    br.failures++
+    let hold = breakerDelay(br.failures)
     if (status === 429) {
-      hold = Math.max(hold, parseRetryAfter(err instanceof UpstreamError ? err.retryAfter ?? null : null, now()))
+      hold = Math.max(hold, parseRetryAfter(err instanceof UpstreamError ? err.retryAfter ?? null : null, t))
       warn('429', `rate limited by CoinGecko; backing off for ${Math.round(hold / 1000)} s`)
     }
-    breaker.until = Math.max(breaker.until, now() + hold)
-    warn(`upstream:${req.endpoint}`, `upstream request failed (${describe(err)}); skipping CoinGecko for ${Math.round(hold / 1000)} s`)
+    br.until = t + hold
+    const which = req.endpoint === 'coins/kadena' ? 'coins/kadena' : 'charts'
+    warn(`upstream:${which}`, `upstream request failed (${describe(err)}); skipping CoinGecko ${which} for ${Math.round(hold / 1000)} s`)
   }
 
-  function fetchUpstream(req: ValidRequest): Promise<Entry> {
+  function fetchUpstream(req: ValidRequest, probe = false): Promise<Entry> {
     const running = inFlight.get(req.key)
     if (running) return running
     const isChart = req.endpoint !== 'coins/kadena'
     if (isChart && chartCalls >= MAX_CONCURRENT_CHART_CALLS) return Promise.reject(new Error('too many concurrent chart calls'))
+    const br = breakerFor(req)
     const url = new URL(`${baseUrl}/${req.endpoint}`)
     if (req.params.length) url.search = new URLSearchParams(req.params).toString()
     if (isChart) chartCalls++
+    if (probe) br.probing = true
     const p = (async () => {
       try {
         const body = await fetchJson(fetchImpl, url.toString(), {
@@ -373,19 +431,23 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
           timeoutMs: UPSTREAM_TIMEOUT_MS,
           maxBytes: UPSTREAM_MAX_BYTES,
         })
-        if (!isUsableBody(req.endpoint, body)) throw new Error('unexpected response shape')
+        if (!isUsableBody(req.endpoint, body)) throw new UnusableError('unexpected response shape')
         const at = now()
-        const entry: Entry = { body: body as Rec, at, asOf: dataTime(req, body as Rec, at) }
+        const dataAt = dataTime(req, body as Rec, at)
+        const entry: Entry = { body: body as Rec, at, dataAt, asOf: new Date(dataAt).toISOString() }
         setEntry(req, entry)
-        breaker.failures = 0
-        breaker.until = 0
+        br.failures = 0
+        br.until = 0
         return entry
       } catch (err) {
-        recordFailure(req, err)
+        const status = err instanceof UpstreamError ? err.status : undefined
+        if (err instanceof UnusableError || (status && status >= 400 && status < 500 && status !== 429)) recordNegative(req, err)
+        else recordFailure(req, err)
         throw err
       } finally {
         inFlight.delete(req.key)
         if (isChart) chartCalls--
+        if (probe) br.probing = false
       }
     })()
     inFlight.set(req.key, p)
@@ -421,23 +483,25 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
     return ratesInFlight
   }
 
+  // Never rejects.
   async function fallback(): Promise<ProxyResult | null> {
     try {
       const doc = await loadRates()
       const mapped = mapRatesToCoinGecko(doc)
-      if (!mapped || !rates) {
+      if (!mapped || !ratesPrice) {
         warn('rates-shape', 'ZelCore rates document has no usable kadena entry')
         return null
       }
       const usd = (mapped.market_data as { current_price: { usd: number } }).current_price.usd
-      if (ratesPrice && usd === ratesPrice.usd && now() - ratesPrice.since > RATES_FROZEN_AFTER_MS) {
+      if (usd === ratesPrice.usd && now() - ratesPrice.since >= RATES_FROZEN_AFTER_MS) {
         if (!frozenLogged) {
           frozenLogged = true
-          sink(`${LOG} ZelCore rates kadena price unchanged for over 1 h; treating it as frozen and not serving it`)
+          sink(`${LOG} ZelCore rates kadena price unchanged for 15 min or more; treating it as frozen and not serving it`)
         }
         return null
       }
-      return result(mapped, 'fallback', new Date(rates.at).toISOString())
+      // asOf: when this price value was first seen, not when the document was fetched.
+      return result(mapped, 'fallback', new Date(ratesPrice.since).toISOString())
     } catch (err) {
       warn('rates-error', `ZelCore rates fallback failed: ${describe(err)}`)
       return null
@@ -446,42 +510,72 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
 
   const result = (body: Rec, source: Source, asOf: string): ProxyResult => ({ body: { ...body, asOf, source }, source, asOf })
 
+  function unavailable(br: Breaker): never {
+    const t = now()
+    const retryAfterSec = t < br.until ? Math.ceil((br.until - t) / 1000) : undefined
+    throw new ProxyError(503, 'CoinGecko data unavailable', retryAfterSec)
+  }
+
+  // Healthy breaker, no usable copy, live price: CoinGecko first, the fallback from 1 s on, and the
+  // first usable answer wins. The CoinGecko call keeps running to fill the cache.
+  async function raceCoin(req: ValidRequest): Promise<ProxyResult | null> {
+    // An answer whose data is already 15 min old is cached (so it is not asked again at once) but not served.
+    const upstream = fetchUpstream(req).then((e) => (usable(req, e, now()) ? result(e.body, 'miss', e.asOf) : null), () => null)
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const delayed = new Promise<ProxyResult | null>((resolve) => {
+      timer = setTimeout(() => { fallback().then(resolve) }, FALLBACK_DELAY_MS)
+    })
+    try {
+      const first = await Promise.race([upstream, delayed.then((fb) => fb ?? upstream)])
+      if (first) return first
+    } finally {
+      clearTimeout(timer)
+    }
+    return fallback()
+  }
+
   async function get(req: ValidRequest): Promise<ProxyResult> {
     const t = now()
-    const entry = getEntry(req)
-    const age = entry ? t - entry.at : Infinity
-    if (entry && age < ttl(req, entry)) return result(entry.body, 'fresh', entry.asOf)
-
-    const blocked = t < breaker.until
-    if (entry && age < staleMax(req)) {
-      // Answer now; refresh in the background (single-flight), unless the breaker is open.
-      if (!blocked) fetchUpstream(req).catch(() => {})
-      return result(entry.body, 'stale', entry.asOf)
-    }
-
-    // No usable copy. For the live price, start the fallback once CoinGecko has had a second, so a
-    // hanging CoinGecko plus a hanging rates host still answer within the CoinGecko timeout.
     const isCoin = req.endpoint === 'coins/kadena'
-    let pendingFallback: Promise<ProxyResult | null> | null = null
-    const startFallback = () => (pendingFallback ??= fallback())
-    if (!blocked) {
-      const timer = isCoin ? setTimeout(startFallback, UPSTREAM_TIMEOUT_MS - RATES_TIMEOUT_MS) : undefined
-      try {
-        const fetched = await fetchUpstream(req)
-        return result(fetched.body, 'miss', fetched.asOf)
-      } catch {
-        // already recorded and logged
-      } finally {
-        clearTimeout(timer)
-      }
+    const br = breakerFor(req)
+    const entry = getEntry(req)
+    const copyOk = entry !== null && usable(req, entry, t)
+    if (entry && copyOk && t - entry.at < ttl(req, entry)) return result(entry.body, 'fresh', entry.asOf)
+
+    // May this request reach CoinGecko, and must it wait for it?
+    //   wait:  healthy breaker, no usable copy, key not negative;
+    //   background: a usable copy to refresh, or the breaker's half-open probe after a failure;
+    //   none:  breaker open, a probe already running, a negative key, or a live-price copy fetched
+    //          under a minute ago whose data is already too old.
+    const negativeKey = isNegative(req, t)
+    const open = t < br.until
+    const recentlyFetched = entry !== null && t - entry.at < ttl(req, entry)
+    let call: 'wait' | 'background' | 'none' = 'none'
+    if (!negativeKey && !open && !recentlyFetched) {
+      if (br.failures > 0) call = br.probing ? 'none' : 'background'
+      else call = copyOk ? 'background' : 'wait'
     }
-    if (isCoin) {
-      const fb = await startFallback()
+
+    if (call === 'background') fetchUpstream(req, br.failures > 0).catch(() => {})
+    if (entry && copyOk) return result(entry.body, 'stale', entry.asOf)
+
+    if (call === 'wait') {
+      if (isCoin) {
+        const r = await raceCoin(req)
+        if (r) return r
+      } else {
+        try {
+          const fetched = await fetchUpstream(req)
+          return result(fetched.body, 'miss', fetched.asOf)
+        } catch {
+          // already recorded and logged
+        }
+      }
+    } else if (isCoin) {
+      const fb = await fallback()
       if (fb) return fb
     }
-
-    const retryAfterSec = now() < breaker.until ? Math.ceil((breaker.until - now()) / 1000) : undefined
-    throw new ProxyError(503, 'CoinGecko data unavailable', retryAfterSec)
+    return unavailable(br)
   }
 
   return { get, size: () => charts.size }
