@@ -64,3 +64,48 @@ $ pnpm install
 ```
 
 When working on frontend, run `pnpm web dev`. Files will be compiled, concatenated and the browser will auto update.
+
+## Docker
+
+The `Dockerfile` builds Kadscan from source (`npm ci && npm run build`) and runs the resulting `.output` as the unprivileged `node` user on port 3000.
+
+Some settings are read by `nuxt.config.ts` while building, so they are baked into the image. Pass them as build arguments. None has a default in the `Dockerfile`, and an argument you leave out falls back to the default in `nuxt.config.ts`:
+
+| Build argument | Purpose |
+| --- | --- |
+| `KADINDEXER_MAINNET_API_URL`, `KADINDEXER_MAINNET_API_KEY` | Mainnet indexer GraphQL endpoint and API key |
+| `KADINDEXER_TESTNET_API_URL`, `KADINDEXER_TESTNET_API_KEY` | Testnet indexer GraphQL endpoint and API key |
+| `CG_KEY`, `CG_IS_DEMO_API_KEY`, `CG_URL` | CoinGecko API key, whether it is a demo key, and base URL |
+
+Build arguments end up in the image build history and in the built output, so keep images built with keys private.
+
+```bash
+docker build \
+  --build-arg KADINDEXER_MAINNET_API_URL=https://indexer.example.com/graphql \
+  -t kadscan .
+```
+
+## Hosted by Flux content
+
+When Kadscan runs as an explorer hosted by Flux, it can show a banner and a short list of articles supplied by a content feed. The feature is **off by default**: with `HOSTED_BY_FLUX` unset, the server never fetches the feed and no extra markup is rendered.
+
+These variables are read at runtime, so set them on the container, not at build time:
+
+| Variable | Required | Meaning |
+| --- | --- | --- |
+| `HOSTED_BY_FLUX` | no | Set to exactly `true` to turn the feature on. Any other value, or no value, leaves it off. |
+| `EXPLORER_CONTENT_URL` | when on | Full `https:` URL of the feed, including the `coin` query parameter. If it is missing, not `https:`, or has no valid `coin`, the feature stays off and one line is logged. |
+| `EXPLORER_CONTENT_CACHE` | no | File path where the last good feed is saved, so content survives a restart while the feed is unreachable. The directory is not created for you; it must exist and be writable by the `node` user. |
+
+The feed is fetched at start-up and then every 5 minutes. If it cannot be fetched, pages render without the sections. Content older than 24 hours is hidden.
+
+```bash
+docker run -d --name kadscan -p 3000:3000 \
+  -e HOSTED_BY_FLUX=true \
+  -e EXPLORER_CONTENT_URL="https://dashboard.example.com/api/public/explorer/v1/config?coin=kda" \
+  -e EXPLORER_CONTENT_CACHE=/data/explorer-content.json \
+  -v kadscan-data:/data \
+  kadscan
+```
+
+A new named volume is owned by root. Either give the `node` user (uid 1000) write access to it, or leave `EXPLORER_CONTENT_CACHE` unset.
