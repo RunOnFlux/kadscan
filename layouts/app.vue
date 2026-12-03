@@ -3,6 +3,7 @@ import { fetchSharedKadenaData } from "~/composables/useSharedData";
 import HomeAnimation from "~/components/home/Animation.vue";
 
 const route = useRoute();
+const content = useExplorerContent();
 
 // Fetch the data once globally.
 await useAsyncData("global-kda-fetch", async () => {
@@ -26,6 +27,26 @@ await useAsyncData("global-kda-fetch", async () => {
           class="absolute top-0 left-1/2 -translate-x-1/2 w-full max-w-[1400px] h-[250px] object-cover -z-10 pointer-events-none"
         />
         <slot />
+      </div>
+    </div>
+
+    <div
+      v-if="route.name !== 'index' && (content.pageBanner || content.articles.length)"
+      class="w-full"
+    >
+      <div
+        class="w-full max-w-[1400px] mx-auto px-3 md:px-5 pb-6 md:pb-8 grid gap-3 lg:gap-4"
+        :class="content.pageBanner && content.articles.length ? 'lg:grid-cols-2' : ''"
+      >
+        <FluxContentBanner
+          v-if="content.pageBanner"
+          :campaign="content.pageBanner"
+          variant="page"
+        />
+        <FluxArticleRow
+          v-if="content.articles.length"
+          :articles="content.articles"
+        />
       </div>
     </div>
 

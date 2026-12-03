@@ -3,11 +3,15 @@
   "private": true,
   "type": "module",
   "version": "1.0.0",
+  "engines": {
+    "node": ">=22.18"
+  },
   "scripts": {
     "build": "nuxt build",
     "dev": "nuxt dev",
     "generate": "nuxt generate",
     "preview": "nuxt preview",
+    "test": "node --test \"tests/**/*.test.ts\"",
     "postinstall": "nuxt prepare"
   },
   "dependencies": {

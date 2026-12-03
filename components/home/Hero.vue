@@ -1,4 +1,6 @@
-<script lang="ts" setup />
+<script lang="ts" setup>
+const content = useExplorerContent();
+</script>
 
 <template>
   <div class="grid lg:grid-cols-[1fr_auto] mb-10">
@@ -9,6 +11,12 @@
 
       <SearchInput />
     </div>
+
+    <FluxContentBanner
+      v-if="content.homeBanner"
+      :campaign="content.homeBanner"
+      variant="home"
+    />
 
     <!--
     <a

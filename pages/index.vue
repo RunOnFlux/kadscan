@@ -15,6 +15,7 @@ useHead({
   title: 'Kadscan'
 })
 
+const content = useExplorerContent();
 const { $coingecko } = useNuxtApp();
 const { fetchKadenaCandlestickData } = useBinance();
 const { kdaPrice, kdaVariation, kdaMarketCap, gasPriceStats: sharedGasStats } = useSharedData();
@@ -161,6 +162,10 @@ const transactionListTitle = computed(() => {
         </HomeList>
       </div>
     </div>
+    <FluxArticleCards
+      v-if="content.articles.length"
+      :articles="content.articles"
+    />
     <CustomizeModal
       :is-open="isCustomizeModalOpen"
       :card-type="currentCardType"
