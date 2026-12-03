@@ -4,6 +4,9 @@ import type { Article } from '~/server/utils/explorer-content'
 const props = defineProps<{ articles: Article[] }>()
 
 const heading = computed(() => articlesHeading(props.articles))
+// Fewer than three articles read as list rows at every width, one grid column per article.
+const few = computed(() => props.articles.length < 3)
+const count = computed(() => props.articles.length)
 const failed = reactive<Record<string, boolean>>({})
 const root = ref<HTMLElement | null>(null)
 
@@ -31,7 +34,10 @@ onMounted(() => {
       </h2>
       <FluxHostedBy />
     </div>
-    <ul class="grid gap-4 p-4 sm:grid-cols-2 lg:grid-cols-3">
+    <ul
+      class="grid gap-4 p-4"
+      :class="few ? (count === 2 ? 'lg:grid-cols-2' : '') : 'sm:grid-cols-2 lg:grid-cols-3'"
+    >
       <li
         v-for="a in articles"
         :key="a.id"
@@ -41,9 +47,13 @@ onMounted(() => {
           :href="a.url"
           target="_blank"
           rel="noopener"
-          class="group flex gap-3 sm:block rounded-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-link"
+          class="group flex gap-3 rounded-lg focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-link"
+          :class="few ? 'items-center sm:gap-5' : 'sm:block'"
         >
-          <div class="relative shrink-0 w-[112px] sm:w-full aspect-[16/9] rounded-lg overflow-hidden bg-surface-skeleton border border-line-default">
+          <div
+            class="relative shrink-0 aspect-[16/9] rounded-lg overflow-hidden bg-surface-skeleton border border-line-default"
+            :class="few ? (count === 1 ? 'w-[112px] sm:w-[240px] lg:w-[280px]' : 'w-[112px] sm:w-[200px]') : 'w-[112px] sm:w-full'"
+          >
             <img
               v-if="a.thumbnailUrl"
               v-show="!failed[a.id]"
@@ -65,11 +75,17 @@ onMounted(() => {
               {{ articleSourceName(a.source) }}
             </span>
           </div>
-          <div class="min-w-0 sm:mt-3">
+          <div
+            class="min-w-0"
+            :class="few ? '' : 'sm:mt-3'"
+          >
             <p class="text-xs text-font-secondary">
               {{ articleSourceName(a.source) }}<template v-if="formatArticleDate(a.publishedAt)"> · <time :datetime="a.publishedAt">{{ formatArticleDate(a.publishedAt) }}</time></template>
             </p>
-            <p class="mt-1 text-sm sm:text-[15px] font-medium leading-snug text-font-primary line-clamp-2 break-words group-hover:text-link-hover">
+            <p
+              class="mt-1 text-sm sm:text-[15px] font-medium leading-snug text-font-primary line-clamp-2 break-words group-hover:text-link-hover"
+              :class="count === 1 ? 'lg:text-lg' : ''"
+            >
               {{ a.title }}
             </p>
             <span class="sr-only"> (opens in a new tab)</span>

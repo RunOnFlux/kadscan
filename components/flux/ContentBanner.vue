@@ -25,7 +25,7 @@ onMounted(() => {
       :href="campaign.targetUrl"
       target="_blank"
       rel="sponsored noopener noreferrer"
-      class="group flex items-center gap-3 p-3 h-full bg-surface-primary border border-line-default rounded-xl shadow-[0_0_20px_rgba(255,255,255,0.0625)] transition-colors hover:border-line-strong focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-link"
+      class="group flex items-center gap-3 p-3 h-full bg-surface-primary border border-line-default rounded-xl shadow-[0_0_20px_rgba(255,255,255,0.0625)] transition-[border-color] hover:border-line-strong focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-link"
     >
       <div
         v-if="campaign.imageUrl"
