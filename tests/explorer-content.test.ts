@@ -170,3 +170,67 @@ test('stale_after_24h', () => {
   assert.equal(out.articles.length, 1)
   assert.deepEqual(selectContent(null, NOW), EMPTY_CONTENT)
 })
+
+test('dates_must_be_rfc3339_with_zone', () => {
+  for (const bad of ['1', 'March 7, 2026', '2026-03-07T10:00:00', '2026-03-07', '2026-03-07 10:00:00Z']) {
+    const snap = parse([campaign({ startsAt: bad })], [article({ publishedAt: bad })])
+    assert.equal(snap!.campaigns.length, 0, `campaign startsAt ${bad}`)
+    assert.equal(snap!.articles.length, 0, `article publishedAt ${bad}`)
+    assert.equal(parse([campaign({ endsAt: bad })])!.campaigns.length, 0, `campaign endsAt ${bad}`)
+  }
+  for (const good of ['2026-03-07T10:00:00Z', '2026-03-07T10:00:00+02:00', '2026-03-07T10:00:00.123-05:30']) {
+    const snap = parse([campaign({ startsAt: good, endsAt: '2027-01-01T00:00:00Z' })], [article({ publishedAt: good })])
+    assert.equal(snap!.campaigns.length, 1, good)
+    assert.equal(snap!.articles.length, 1, good)
+  }
+})
+
+test('body_cap_counts_bytes', () => {
+  const base = feed([], [], { pad: '' }).length
+  // 'é' is 2 bytes: under 65536 characters, over 65536 bytes.
+  const multi = feed([], [], { pad: 'é'.repeat(Math.ceil((65536 - base) * 0.75)) })
+  assert.ok(multi.length < 65536)
+  assert.ok(new TextEncoder().encode(multi).length > 65536)
+  assert.equal(parseFeed(multi, 'kda', NOW), null)
+  // Exactly 65536 bytes is accepted.
+  const exact = feed([], [], { pad: 'x'.repeat(65536 - base) })
+  assert.equal(new TextEncoder().encode(exact).length, 65536)
+  assert.ok(parseFeed(exact, 'kda', NOW))
+})
+
+test('text_caps_count_bytes', () => {
+  // 300 x 'é' = 300 characters, 600 bytes, over the 480-byte campaign title cap.
+  assert.equal(parse([campaign({ title: 'é'.repeat(300) })])!.campaigns.length, 0)
+  assert.equal(parse([campaign({ title: 'é'.repeat(240) })])!.campaigns.length, 1)
+})
+
+test('unsafe_urls_are_dropped', () => {
+  const bad = [
+    '//example.com/x',
+    'javascript:alert(1)',
+    'https://user:pw@example.com/x',
+    'https://user@example.com/x',
+    'https://@example.com/x',
+    'https://:@example.com/x',
+    'http://example.com/x',
+    'https:///x',
+  ]
+  for (const u of bad) {
+    assert.equal(parse([campaign({ targetUrl: u })])!.campaigns.length, 0, `targetUrl ${u}`)
+    assert.equal(parse([campaign({ imageUrl: u })])!.campaigns.length, 0, `imageUrl ${u}`)
+    assert.equal(parse([], [article({ url: u })])!.articles.length, 0, `article url ${u}`)
+    assert.equal(parse([], [article({ thumbnailUrl: u })])!.articles.length, 0, `thumbnail ${u}`)
+  }
+})
+
+test('urls_are_normalised', () => {
+  const snap = parse([campaign({ targetUrl: 'HTTPS://Example.com' })])
+  assert.equal(snap!.campaigns[0].targetUrl, 'https://example.com/')
+})
+
+test('window_and_age_boundaries', () => {
+  const edge = parse([campaign({ endsAt: NOW.toISOString() })])
+  assert.equal(selectContent(edge, NOW).homeBanner, null)
+  const snap = parse([campaign()])
+  assert.equal(selectContent(snap, new Date(NOW.getTime() + 24 * 3_600_000)).homeBanner?.id, 'c1')
+})

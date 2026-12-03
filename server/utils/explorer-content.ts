@@ -57,23 +57,34 @@ type Rec = Record<string, unknown>
 
 const isRecord = (v: unknown): v is Rec => typeof v === 'object' && v !== null && !Array.isArray(v)
 
-function safeUrl(v: unknown): v is string {
-  if (typeof v !== 'string' || v.length === 0 || v.length > MAX_URL_LENGTH) return false
-  if (/[\r\n\t]/.test(v)) return false
+const encoder = new TextEncoder()
+const byteLength = (s: string) => encoder.encode(s).length
+
+// Returns the normalised URL, or null when it is not a plain https URL without credentials.
+function safeUrl(v: unknown): string | null {
+  if (typeof v !== 'string' || v.length === 0 || byteLength(v) > MAX_URL_LENGTH) return null
+  // Strict shape before the WHATWG parser, which would otherwise repair input (strip whitespace,
+  // turn https:///x into https://x/). A raw "@" in the authority also rejects an empty userinfo
+  // (https://@host), which leaves username and password empty after parsing.
+  if (/\s/.test(v) || !/^https:\/\/[^/\\?#]/i.test(v) || /^https:\/\/[^/?#]*@/i.test(v)) return null
   try {
     const u = new URL(v)
-    return u.protocol === 'https:' && u.hostname !== '' && u.username === '' && u.password === ''
+    if (u.protocol !== 'https:' || u.hostname === '' || u.username !== '' || u.password !== '') return null
+    return u.href
   } catch {
-    return false
+    return null
   }
 }
 
-const text = (v: unknown, max: number): v is string => typeof v === 'string' && v.trim() !== '' && v.length <= max
+const text = (v: unknown, max: number): v is string => typeof v === 'string' && v.trim() !== '' && byteLength(v) <= max
 
-// Optional ISO date: absent is fine and yields undefined, present but unparseable is invalid (null).
+// RFC 3339 date-time with a mandatory zone, as in the Go reference's time.RFC3339.
+const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/
+
+// Optional RFC 3339 date: absent is fine and yields undefined, present but malformed is invalid (null).
 function optionalDate(v: unknown): string | undefined | null {
   if (v === undefined || v === null || v === '') return undefined
-  if (typeof v !== 'string' || Number.isNaN(Date.parse(v))) return null
+  if (typeof v !== 'string' || !RFC3339.test(v) || Number.isNaN(Date.parse(v))) return null
   return v
 }
 
@@ -83,8 +94,10 @@ function parseCampaign(raw: unknown, slug: string): Campaign | null {
   if (typeof id !== 'string' || id === '') return null
   if (placement !== 'hero' && placement !== 'sidebar') return null
   if (!text(title, MAX_CAMPAIGN_TITLE)) return null
-  if (typeof description !== 'string' || description.length > MAX_CAMPAIGN_DESCRIPTION) return null
-  if (!safeUrl(imageUrl) || !safeUrl(targetUrl)) return null
+  if (typeof description !== 'string' || byteLength(description) > MAX_CAMPAIGN_DESCRIPTION) return null
+  const image = safeUrl(imageUrl)
+  const target = safeUrl(targetUrl)
+  if (!image || !target) return null
 
   const coinsRaw = raw.coins ?? []
   if (!Array.isArray(coinsRaw) || !coinsRaw.every((c) => typeof c === 'string')) return null
@@ -96,7 +109,7 @@ function parseCampaign(raw: unknown, slug: string): Campaign | null {
   if (startsAt === null || endsAt === null) return null
   if (startsAt && endsAt && Date.parse(endsAt) <= Date.parse(startsAt)) return null
 
-  const out: Campaign = { id, placement, coins, title, description, imageUrl, targetUrl }
+  const out: Campaign = { id, placement, coins, title, description, imageUrl: image, targetUrl: target }
   if (startsAt) out.startsAt = startsAt
   if (endsAt) out.endsAt = endsAt
   return out
@@ -108,13 +121,15 @@ function parseArticle(raw: unknown): Article | null {
   if (typeof id !== 'string' || id === '') return null
   if (source !== 'zelcore' && source !== 'ssp') return null
   if (!text(title, MAX_ARTICLE_TITLE)) return null
-  if (!safeUrl(url)) return null
+  const href = safeUrl(url)
+  if (!href) return null
   if (raw.pinned !== undefined && typeof raw.pinned !== 'boolean') return null
 
-  const out: Article = { id, source, title, url, pinned: raw.pinned === true }
+  const out: Article = { id, source, title, url: href, pinned: raw.pinned === true }
   if (raw.thumbnailUrl !== undefined && raw.thumbnailUrl !== null && raw.thumbnailUrl !== '') {
-    if (!safeUrl(raw.thumbnailUrl)) return null
-    out.thumbnailUrl = raw.thumbnailUrl
+    const thumb = safeUrl(raw.thumbnailUrl)
+    if (!thumb) return null
+    out.thumbnailUrl = thumb
   }
   const publishedAt = optionalDate(raw.publishedAt)
   if (publishedAt === null) return null
@@ -124,7 +139,7 @@ function parseArticle(raw: unknown): Article | null {
 
 // Returns null when the whole feed is rejected. Bad items are dropped, good ones kept.
 export function parseFeed(body: string, slug: string, now: Date): Snapshot | null {
-  if (typeof body !== 'string' || new TextEncoder().encode(body).length > MAX_BODY_BYTES) return null
+  if (byteLength(body) > MAX_BODY_BYTES) return null
   let data: unknown
   try {
     data = JSON.parse(body)
