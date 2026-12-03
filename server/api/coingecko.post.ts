@@ -34,6 +34,8 @@ export default defineEventHandler(async (event: H3Event) => {
     const request = validateRequest(await readBody(event), Date.now());
     const result = await proxy.get(request);
     setResponseHeader(event, 'x-kadscan-cache', result.source);
+    setResponseHeader(event, 'x-kadscan-as-of', result.asOf);
+    // The body is CoinGecko's, plus `asOf` and `source` as extra top-level fields the UI does not read.
     return result.body;
   } catch (error: unknown) {
     if (error instanceof ProxyError) {

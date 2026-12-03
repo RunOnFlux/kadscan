@@ -10,7 +10,8 @@ ARG KADINDEXER_MAINNET_API_URL
 ARG KADINDEXER_MAINNET_API_KEY
 ARG KADINDEXER_TESTNET_API_URL
 ARG KADINDEXER_TESTNET_API_KEY
-# CG_* stay in the server bundle only; they are not sent to the browser.
+# CG_* stay in the server bundle only; they are not sent to the browser. A key passed here is
+# compiled into the image: prefer setting NUXT_CG_KEY (and NUXT_CG_*) on the running container.
 ARG CG_KEY
 ARG CG_IS_DEMO_API_KEY
 ARG CG_URL
