@@ -10,6 +10,8 @@ ARG KADINDEXER_MAINNET_API_URL
 ARG KADINDEXER_MAINNET_API_KEY
 ARG KADINDEXER_TESTNET_API_URL
 ARG KADINDEXER_TESTNET_API_KEY
+# CG_* stay in the server bundle only; they are not sent to the browser. A key passed here is
+# compiled into the image: prefer setting NUXT_CG_KEY (and NUXT_CG_*) on the running container.
 ARG CG_KEY
 ARG CG_IS_DEMO_API_KEY
 ARG CG_URL
@@ -34,8 +36,8 @@ WORKDIR /app
 # .output is self-contained (Nitro bundles its dependencies).
 COPY --from=build --chown=node:node /app/.output ./.output
 
-# Feature settings (HOSTED_BY_FLUX, EXPLORER_CONTENT_URL, EXPLORER_CONTENT_CACHE)
-# are read at runtime: pass them with `docker run -e`.
+# Feature settings (HOSTED_BY_FLUX, EXPLORER_CONTENT_URL, EXPLORER_CONTENT_CACHE,
+# ZELCORE_RATES_URL) are read at runtime: pass them with `docker run -e`.
 # Writable home for EXPLORER_CONTENT_CACHE; a new named volume mounted at /data copies this ownership.
 RUN mkdir -p /data && chown node:node /data
 USER node

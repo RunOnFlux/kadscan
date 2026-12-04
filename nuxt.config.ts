@@ -30,10 +30,13 @@ export default defineNuxtConfig({
     kadindexerMainnetApiKey: process.env.KADINDEXER_MAINNET_API_KEY,
     kadindexerTestnetApiUrl: process.env.KADINDEXER_TESTNET_API_URL || 'https://api.testnet.kadindexer.io/v0',
     kadindexerTestnetApiKey: process.env.KADINDEXER_TESTNET_API_KEY,
+    // CoinGecko settings are server-only: only server/api/coingecko.post.ts reads them.
+    // Under `public` they were serialized into every page, which would expose the API key.
+    // CG_URL is empty by default so the handler picks the Pro or free root from the key type.
+    CG_KEY: process.env.CG_KEY,
+    CG_IS_DEMO_API_KEY: process.env.CG_IS_DEMO_API_KEY || 'false',
+    CG_URL: process.env.CG_URL || '',
     public: {
-      CG_KEY: process.env.CG_KEY,
-      CG_IS_DEMO_API_KEY: process.env.CG_IS_DEMO_API_KEY || 'false',
-      CG_URL: process.env.CG_URL || "https://api.coingecko.com/api/v3",
       // PostHog public runtime config
       posthogPublicKey: process.env.NUXT_PUBLIC_POSTHOG_KEY,
       posthogHost: process.env.NUXT_PUBLIC_POSTHOG_HOST || 'https://us.i.posthog.com',
