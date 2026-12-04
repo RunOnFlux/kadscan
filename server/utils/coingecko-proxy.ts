@@ -16,9 +16,13 @@
 //      price is not frozen. On a healthy breaker it is started 1 s into the CoinGecko call, and
 //      whichever usable answer comes first is returned;
 //   5. otherwise 503.
-// A 200 with an unusable body, or a 4xx other than 429, is a per-key negative result: that key is not
-// asked again for 10 min, the old copy (if any) is kept, and no breaker counts it. Clients choose the
-// key, so letting them trip a breaker would be a denial of service.
+// A 200 with an unusable body (empty, not JSON, too large or the wrong shape), or a 4xx other than 429,
+// is a per-key negative result: that key is not asked again for 10 min, the old copy (if any) is kept,
+// and no breaker counts it. Clients choose the key, so letting them trip a breaker would be a denial of
+// service. CoinGecko did answer, so a half-open probe that gets one closes the breaker as usual.
+// Chart calls that start a fresh fetch share a token bucket (20 per minute): when it is empty a chart
+// request is answered from its cached copy or with 503, and no breaker counts it. Clients choose chart
+// keys, so this caps the CoinGecko calls they can cause. coins/kadena never draws from it.
 // Every answer carries `asOf` (ISO time of the upstream data) and `source` as extra top-level fields.
 
 const LOG = '[coingecko]'
@@ -30,6 +34,8 @@ export const CHART_STALE_MAX_MS = 24 * 60 * 60_000
 export const PAST_DAY_TTL_MS = 24 * 60 * 60_000
 export const MAX_ENTRIES = 200
 export const MAX_CONCURRENT_CHART_CALLS = 4
+// Fresh chart fetches allowed per minute, across all keys (token bucket, burst of the same size).
+export const CHART_CALLS_PER_MIN = 20
 export const LOG_PERIOD_MS = 5 * 60_000
 export const BREAKER_BASE_MS = 30_000
 export const BREAKER_MAX_MS = 5 * 60_000
@@ -50,6 +56,8 @@ export const RATES_MAX_BYTES = 512 * 1024
 // The rates document has no update time, so a Kadena price that has not changed for this long since it
 // was first seen is treated as frozen and not served. Same cap as the live CoinGecko price; the real
 // Kadena USD price moves far more often than that.
+// The document is read in the background with each coins/kadena refresh (at most once a minute), so
+// "first seen" keeps tracking the price while CoinGecko is healthy, not only during an outage.
 // Accepted gap: "first seen" starts when this process first reads the document, so a price that was
 // already frozen at startup can be served for up to 15 min after a restart (rates-api frozen, CoinGecko
 // failing and a fresh process, all at once). The real fix is an update time in the rates document.
@@ -192,7 +200,7 @@ export function isUsableBody(endpoint: Endpoint, body: unknown): boolean {
 
 // Reads at most maxBytes of the body; aborts the request as soon as it goes past the cap.
 async function readCapped(res: Response, controller: AbortController, maxBytes: number): Promise<string> {
-  if (!res.body) throw new Error('empty response body')
+  if (!res.body) throw new UnusableError('empty response body')
   const reader = res.body.getReader()
   const chunks: Uint8Array[] = []
   let total = 0
@@ -210,8 +218,11 @@ async function readCapped(res: Response, controller: AbortController, maxBytes: 
   return Buffer.concat(chunks).toString('utf8')
 }
 
-// A complete answer that cannot be used: too large, not JSON, or not the expected shape.
+// A complete answer that cannot be used: empty, too large, not JSON, or not the expected shape.
 class UnusableError extends Error {}
+
+// The chart token bucket is empty; not an upstream failure.
+class ChartBudgetError extends Error {}
 
 class UpstreamError extends Error {
   status?: number
@@ -294,6 +305,7 @@ export type ProxyOptions = {
   now?: () => number
   log?: (msg: string) => void
   maxEntries?: number
+  chartCallsPerMin?: number
 }
 
 // at: when the copy was fetched (drives TTLs); dataAt: time of the upstream data (drives the
@@ -319,6 +331,16 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
   // Per-key negative results (unusable 200, 4xx other than 429): key -> not asked again until.
   const negative = new Map<string, number>()
   let chartCalls = 0
+  // Token bucket for fresh chart fetches.
+  const chartRate = opts.chartCallsPerMin ?? CHART_CALLS_PER_MIN
+  let chartTokens = chartRate
+  let chartTokensAt = now()
+  const refillChartTokens = (t: number): void => {
+    chartTokens = Math.min(chartRate, chartTokens + ((t - chartTokensAt) * chartRate) / 60_000)
+    chartTokensAt = t
+  }
+  // Seconds until the next chart token.
+  const chartWaitSec = (): number => Math.max(1, Math.ceil(((1 - chartTokens) * 60) / chartRate))
 
   // Separate breakers, so chart traffic (whose keys clients choose) can never block the live price.
   const coinBreaker: Breaker = { until: 0, failures: 0, probing: false }
@@ -331,6 +353,8 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
   // Frozen-price check: the Kadena price last seen in the rates document, and since when.
   let ratesPrice: { usd: number; since: number } | null = null
   let frozenLogged = false
+  // Last background read of the rates document alongside a coins/kadena refresh.
+  let ratesRefreshAt = -Infinity
 
   const getEntry = (req: ValidRequest): Entry | null => {
     if (req.endpoint === 'coins/kadena') return coin
@@ -418,6 +442,14 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
     if (running) return running
     const isChart = req.endpoint !== 'coins/kadena'
     if (isChart && chartCalls >= MAX_CONCURRENT_CHART_CALLS) return Promise.reject(new Error('too many concurrent chart calls'))
+    if (isChart) {
+      refillChartTokens(now())
+      if (chartTokens < 1) {
+        warn('chart-budget', `chart call budget (${chartRate}/min) used up; answering charts from the cache or with 503`)
+        return Promise.reject(new ChartBudgetError('chart call budget used up'))
+      }
+      chartTokens--
+    }
     const br = breakerFor(req)
     const url = new URL(`${baseUrl}/${req.endpoint}`)
     if (req.params.length) url.search = new URLSearchParams(req.params).toString()
@@ -441,8 +473,14 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
         return entry
       } catch (err) {
         const status = err instanceof UpstreamError ? err.status : undefined
-        if (err instanceof UnusableError || (status && status >= 400 && status < 500 && status !== 429)) recordNegative(req, err)
-        else recordFailure(req, err)
+        if (err instanceof UnusableError || (status && status >= 400 && status < 500 && status !== 429)) {
+          recordNegative(req, err)
+          // CoinGecko answered, so a half-open probe ends normally and cannot hold the breaker half-open.
+          if (probe) {
+            br.failures = 0
+            br.until = 0
+          }
+        } else recordFailure(req, err)
         throw err
       } finally {
         inFlight.delete(req.key)
@@ -451,6 +489,7 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
       }
     })()
     inFlight.set(req.key, p)
+    if (!isChart) refreshRates()
     return p
   }
 
@@ -481,6 +520,15 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
         })
     }
     return ratesInFlight
+  }
+
+  // Keeps the frozen-price tracking current while CoinGecko is healthy: one background read of the rates
+  // document per coins/kadena refresh, at most once a minute (loadRates is single-flight).
+  function refreshRates(): void {
+    const t = now()
+    if (t - ratesRefreshAt < RATES_TTL_MS) return
+    ratesRefreshAt = t
+    loadRates().catch(() => {})
   }
 
   // Never rejects.
@@ -567,8 +615,9 @@ export function createCoinGeckoProxy(opts: ProxyOptions) {
         try {
           const fetched = await fetchUpstream(req)
           return result(fetched.body, 'miss', fetched.asOf)
-        } catch {
-          // already recorded and logged
+        } catch (err) {
+          // Upstream errors are already recorded and logged.
+          if (err instanceof ChartBudgetError) throw new ProxyError(503, 'CoinGecko data unavailable', chartWaitSec())
         }
       }
     } else if (isCoin) {

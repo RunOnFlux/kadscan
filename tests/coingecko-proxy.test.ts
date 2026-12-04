@@ -3,6 +3,7 @@ import assert from 'node:assert/strict'
 import {
   BREAKER_BASE_MS,
   BREAKER_MAX_MS,
+  CHART_CALLS_PER_MIN,
   CHART_STALE_MAX_MS,
   CHART_TTL_MS,
   COIN_STALE_MAX_MS,
@@ -59,7 +60,7 @@ const flush = async () => {
 }
 
 // A scripted fetch: `route` decides each reply, `calls` records every URL.
-function harness(route: (url: string, n: number) => Reply | Promise<Reply>, maxEntries?: number) {
+function harness(route: (url: string, n: number) => Reply | Promise<Reply>, maxEntries?: number, chartCallsPerMin?: number) {
   let clock = T0
   const calls: string[] = []
   const logs: string[] = []
@@ -71,7 +72,7 @@ function harness(route: (url: string, n: number) => Reply | Promise<Reply>, maxE
     const text = r.raw ?? JSON.stringify(r.body ?? {})
     return new Response(text, { status: r.status ?? 200, headers: r.headers })
   }) as typeof fetch
-  const proxy = createCoinGeckoProxy({ baseUrl: CG, ratesUrl: RATES, fetchImpl, now: () => clock, log: (m) => logs.push(m), maxEntries })
+  const proxy = createCoinGeckoProxy({ baseUrl: CG, ratesUrl: RATES, fetchImpl, now: () => clock, log: (m) => logs.push(m), maxEntries, chartCallsPerMin })
   const get = async (endpoint: string, params: Record<string, unknown> = {}) => proxy.get(validateRequest({ endpoint, params }, clock))
   return {
     proxy,
@@ -241,7 +242,7 @@ test('size_cap_evicts_least_recently_used_chart', async () => {
 })
 
 test('default_size_cap_bounds_the_cache', async () => {
-  const h = harness(() => ({ body: chart() }))
+  const h = harness(() => ({ body: chart() }), undefined, 1000)
   for (let d = 1; d <= 250; d++) await h.get('coins/kadena/market_chart/range', range(TODAY - d * DAY))
   assert.equal(h.proxy.size(), 200)
 })
@@ -397,9 +398,10 @@ test('parse_retry_after_formats_and_clamps', () => {
 test('h2_live_price_copy_served_for_at_most_15_min_then_fallback_then_503', async () => {
   let cgUp = true
   let ratesUp = true
+  let usd = 0.0055
   const h = harness((url) => {
     if (isCg(url)) return cgUp ? { body: coin(0.006) } : { status: 500 }
-    return ratesUp ? { body: ratesDoc() } : { status: 500 }
+    return ratesUp ? { body: ratesPrice(usd) } : { status: 500 }
   })
   const fetched = await h.get('coins/kadena')
   assert.equal(fetched.body.source, 'miss')
@@ -410,12 +412,14 @@ test('h2_live_price_copy_served_for_at_most_15_min_then_fallback_then_503', asyn
   const old = await h.get('coins/kadena')
   assert.equal(old.source, 'stale')
   assert.equal(old.body.asOf, new Date(T0).toISOString(), 'asOf tells the copy is ~15 min old')
-  assert.equal(h.ratesCalls(), 0, 'a young copy beats the fallback')
+  assert.equal(h.ratesCalls(), 2, 'rates read only in the background, alongside the two CoinGecko calls')
+  await flush()
+  usd = 0.0056 // the rates price moved, so it is not frozen
   h.advance(1 + BREAKER_MAX_MS)
   const fb = await h.get('coins/kadena')
   assert.equal(fb.source, 'fallback', 'past 15 min the CoinGecko copy is not served')
   assert.equal(fb.body.source, 'fallback')
-  assert.deepEqual(strip(fb.body), mapRatesToCoinGecko(ratesDoc()))
+  assert.deepEqual(strip(fb.body), mapRatesToCoinGecko(ratesPrice(0.0056)))
   ratesUp = false
   h.advance(RATES_TTL_MS + BREAKER_MAX_MS)
   await assert.rejects(h.get('coins/kadena'), unavailable)
@@ -727,4 +731,77 @@ test('l3_live_price_age_counts_from_coingecko_last_updated', async () => {
   reply = { ...coin(0.006), last_updated: 'yesterday' }
   const h3 = harness(() => ({ body: reply }))
   assert.equal((await h3.get('coins/kadena')).asOf, new Date(T0).toISOString())
+})
+
+// ---- Round 3: chart call budget, rates tracked while healthy, empty bodies, half-open probes ----
+
+test('la_fresh_chart_fetches_share_a_20_per_minute_budget_that_never_trips_a_breaker', async () => {
+  assert.equal(CHART_CALLS_PER_MIN, 20)
+  const h = harness((url) => (url.includes('market_chart') ? { body: chart() } : { body: coin() }))
+  const chartCalls = () => h.calls.filter((c) => c.includes('market_chart')).length
+  await h.get('coins/kadena/market_chart', CHART)
+  h.advance(CHART_TTL_MS)
+  for (let d = 1; d <= 20; d++) assert.equal((await h.get('coins/kadena/market_chart/range', range(TODAY - d * DAY))).source, 'miss')
+  assert.equal(chartCalls(), 21)
+  await assert.rejects(
+    h.get('coins/kadena/market_chart/range', range(TODAY - 21 * DAY)),
+    (e: unknown) => unavailable(e) && (e as ProxyError).retryAfterSec! >= 1,
+    'budget used up: 503 with nothing cached',
+  )
+  assert.equal((await h.get('coins/kadena/market_chart/range', range(TODAY - DAY))).source, 'fresh', 'cached copies still served')
+  assert.equal((await h.get('coins/kadena/market_chart', CHART)).source, 'stale', 'an older copy is served')
+  await flush()
+  assert.equal(chartCalls(), 21, 'no refresh while the budget is empty')
+  assert.equal((await h.get('coins/kadena')).source, 'miss', 'coins/kadena is never limited by it')
+  h.advance(3_000) // one token back
+  assert.equal((await h.get('coins/kadena/market_chart/range', range(TODAY - 21 * DAY))).source, 'miss', 'the breaker never counted it')
+  assert.equal(chartCalls(), 22)
+})
+
+test('lb_rates_price_frozen_before_the_outage_is_not_served_15_min_after_first_seen', async () => {
+  let cgUp = true
+  let usd = 0.5
+  const h = harness((url) => (isCg(url) ? (cgUp ? { body: coin(0.55) } : { status: 500 }) : { body: ratesPrice(usd) }))
+  // 12:00 to 14:00 with CoinGecko healthy; rates-api freezes at 0.6 from 13:00.
+  for (let m = 0; m < 120; m++) {
+    if (m === 60) usd = 0.6
+    assert.notEqual((await h.get('coins/kadena')).source, 'fallback')
+    await flush()
+    h.advance(COIN_TTL_MS)
+  }
+  assert.ok(h.ratesCalls() >= 100, 'rates read alongside each coins/kadena refresh')
+  // 14:00: CoinGecko fails. Once the last copy is past 15 min, 0.6 (first seen near 13:00) is frozen.
+  cgUp = false
+  h.advance(COIN_STALE_MAX_MS)
+  await assert.rejects(h.get('coins/kadena'), unavailable)
+  assert.ok(h.logs.some((l) => l.includes('frozen')))
+})
+
+test('info_null_body_is_a_per_key_negative_result_not_a_breaker_failure', async () => {
+  const urls: string[] = []
+  const fetchImpl = (async (u: string) => {
+    urls.push(String(u))
+    return String(u).includes(`from=${TODAY - DAY}`) ? new Response(null, { status: 200 }) : new Response(JSON.stringify(chart()))
+  }) as unknown as typeof fetch
+  const proxy = createCoinGeckoProxy({ baseUrl: CG, ratesUrl: RATES, fetchImpl, now: () => T0, log: () => {} })
+  const get = (from: number) => proxy.get(validateRequest({ endpoint: 'coins/kadena/market_chart/range', params: range(from) }, T0))
+  await assert.rejects(get(TODAY - DAY), unavailable)
+  await assert.rejects(get(TODAY - DAY), unavailable)
+  assert.equal(urls.length, 1, 'that key is not asked again')
+  assert.equal((await get(TODAY - 2 * DAY)).source, 'miss', 'the chart breaker did not count it')
+})
+
+test('info_half_open_probe_with_an_unusable_answer_closes_the_breaker', async () => {
+  const h = harness((url) => {
+    if (url.includes(`from=${TODAY - DAY}`)) return { status: 500 }
+    if (url.includes(`from=${TODAY - 2 * DAY}`)) return { body: { prices: [] } }
+    return { body: chart() }
+  })
+  await assert.rejects(h.get('coins/kadena/market_chart/range', range(TODAY - DAY)), unavailable)
+  h.advance(BREAKER_BASE_MS)
+  // This request becomes the half-open probe and gets an unusable answer.
+  await assert.rejects(h.get('coins/kadena/market_chart/range', range(TODAY - 2 * DAY)), unavailable)
+  await flush()
+  assert.equal(h.cgCalls(), 2)
+  assert.equal((await h.get('coins/kadena/market_chart/range', range(TODAY - 3 * DAY))).source, 'miss', 'breaker closed: the next miss waits for CoinGecko')
 })
