@@ -96,6 +96,11 @@ const transactionListTitle = computed(() => {
       :gas-price-stats="gasPriceStats"
     />
 
+    <FluxProductStrip
+      v-if="content.products?.length"
+      :products="content.products"
+    />
+
     <div
       class="grid lg:grid-cols-2 gap-4 mb-4"
     >
