@@ -24,16 +24,30 @@ export type Article = {
   pinned: boolean
 }
 
+// A Flux ecosystem product tile, shown under "Flux ecosystem products", never as an advertisement.
+// color is a validated #RRGGBB or absent; ctaLabel already carries the default.
+export type Product = {
+  id: string
+  name: string
+  tagline: string
+  targetUrl: string
+  iconUrl?: string
+  ctaLabel: string
+  color?: string
+}
+
 export type Snapshot = {
   fetchedAt: string
   campaigns: Campaign[]
   articles: Article[]
+  products: Product[]
 }
 
 export type ExplorerContent = {
   homeBanner: Campaign | null
   pageBanner: Campaign | null
   articles: Article[]
+  products: Product[]
 }
 
 export const MAX_BODY_BYTES = 65536
@@ -41,16 +55,32 @@ export const MAX_CAMPAIGNS = 8
 export const MAX_ARTICLES = 6
 export const VISIBLE_ARTICLES = 3
 export const MAX_AGE_MS = 24 * 60 * 60 * 1000
+// The feed may serve six products; a feed with more is rejected, as in the reference.
+export const MAX_PRODUCTS = 6
+// Tiles that fit side by side on desktop; more make the strip scroll with the next one peeking in.
+export const VISIBLE_PRODUCTS = 4
+// Flux Blue Wave: the accent of a product without a color.
+export const DEFAULT_PRODUCT_COLOR = '#2B61D1'
+export const DEFAULT_PRODUCT_CTA = 'Learn more'
+// WCAG AA ratio white CTA text needs on the product color for the CTA to be filled.
+export const MIN_CTA_CONTRAST = 4.5
 
 const MAX_URL_LENGTH = 2048
 const MAX_CAMPAIGN_TITLE = 480
 const MAX_CAMPAIGN_DESCRIPTION = 960
 const MAX_ARTICLE_TITLE = 800
+// Product limits are in characters (code points), as the dashboard counts them.
+const MAX_PRODUCT_NAME = 40
+const MAX_PRODUCT_TAGLINE = 120
+const MAX_PRODUCT_CTA = 24
+const PRODUCT_ID = /^[a-z0-9-]{1,64}$/
+const HEX_COLOR = /^#[0-9a-fA-F]{6}$/
 
 export const EMPTY_CONTENT: ExplorerContent = Object.freeze({
   homeBanner: null,
   pageBanner: null,
   articles: Object.freeze([]) as unknown as Article[],
+  products: Object.freeze([]) as unknown as Product[],
 }) as ExplorerContent
 
 type Rec = Record<string, unknown>
@@ -137,6 +167,38 @@ function parseArticle(raw: unknown): Article | null {
   return out
 }
 
+const chars = (s: string) => [...s].length
+
+// Optional short text: absent, null or blank yields '', a non-string or an over-long string is invalid (null).
+function optionalText(v: unknown, max: number): string | null {
+  if (v === undefined || v === null) return ''
+  if (typeof v !== 'string' || chars(v) > max) return null
+  return v.trim() === '' ? '' : v
+}
+
+// Returns the product, 'skip' for a product without a name (it takes no slot), or null when invalid.
+function parseProduct(raw: unknown): Product | 'skip' | null {
+  if (!isRecord(raw)) return null
+  const { id, name } = raw
+  if (typeof id !== 'string' || !PRODUCT_ID.test(id)) return null
+  const target = safeUrl(raw.targetUrl)
+  if (!target) return null
+  const label = optionalText(name, MAX_PRODUCT_NAME)
+  const tagline = optionalText(raw.tagline, MAX_PRODUCT_TAGLINE)
+  const cta = optionalText(raw.ctaLabel, MAX_PRODUCT_CTA)
+  if (label === null || tagline === null || cta === null) return null
+
+  const out: Product = { id, name: label, tagline, targetUrl: target, ctaLabel: cta || DEFAULT_PRODUCT_CTA }
+  if (raw.iconUrl !== undefined && raw.iconUrl !== null && raw.iconUrl !== '') {
+    const icon = safeUrl(raw.iconUrl)
+    if (!icon) return null
+    out.iconUrl = icon
+  }
+  // An invalid color is dropped and the product stays.
+  if (typeof raw.color === 'string' && HEX_COLOR.test(raw.color)) out.color = raw.color
+  return label === '' ? 'skip' : out
+}
+
 // Returns null when the whole feed is rejected. Bad items are dropped, good ones kept.
 export function parseFeed(body: string, slug: string, now: Date): Snapshot | null {
   if (byteLength(body) > MAX_BODY_BYTES) return null
@@ -149,7 +211,10 @@ export function parseFeed(body: string, slug: string, now: Date): Snapshot | nul
   if (!isRecord(data) || data.version !== 1) return null
   const campaignsRaw = data.campaigns ?? []
   const articlesRaw = data.articles ?? []
-  if (!Array.isArray(campaignsRaw) || !Array.isArray(articlesRaw)) return null
+  const productsRaw = data.products ?? []
+  if (!Array.isArray(campaignsRaw) || !Array.isArray(articlesRaw) || !Array.isArray(productsRaw)) return null
+  // The reference rejects a feed with more than six products rather than picking six of them.
+  if (productsRaw.length > MAX_PRODUCTS) return null
 
   const wanted = slug.toLowerCase()
   const campaigns: Campaign[] = []
@@ -164,7 +229,12 @@ export function parseFeed(body: string, slug: string, now: Date): Snapshot | nul
     const a = parseArticle(raw)
     if (a) articles.push(a)
   }
-  return { fetchedAt: now.toISOString(), campaigns, articles }
+  const products: Product[] = []
+  for (const raw of productsRaw) {
+    const p = parseProduct(raw)
+    if (p && p !== 'skip') products.push(p)
+  }
+  return { fetchedAt: now.toISOString(), campaigns, articles, products }
 }
 
 function campaignActive(c: Campaign, nowMs: number): boolean {
@@ -204,5 +274,33 @@ export function selectContent(snap: Snapshot | null, now: Date): ExplorerContent
     homeBanner: firstWithPlacement(active, 'hero', 'sidebar'),
     pageBanner: firstWithPlacement(active, 'sidebar', 'hero'),
     articles: orderArticles(snap.articles).slice(0, VISIBLE_ARTICLES),
+    products: snap.products ?? [],
   }
+}
+
+// The tile accent: the product color when it is a valid #RRGGBB, else Flux Blue Wave.
+// Only this value reaches the tile's style attribute.
+export function productAccent(p: Pick<Product, 'color'>): string {
+  return typeof p.color === 'string' && HEX_COLOR.test(p.color) ? p.color : DEFAULT_PRODUCT_COLOR
+}
+
+// WCAG 2 contrast ratio between white and a #RRGGBB color.
+export function contrastWithWhite(hex: string): number {
+  const channel = (i: number) => {
+    const c = parseInt(hex.slice(1 + 2 * i, 3 + 2 * i), 16) / 255
+    return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4
+  }
+  const l = 0.2126 * channel(0) + 0.7152 * channel(1) + 0.0722 * channel(2)
+  return 1.05 / (l + 0.05)
+}
+
+// Filled CTA with white text only when white on the accent reaches 4.5:1; otherwise outlined with dark text.
+export function productCtaFilled(p: Pick<Product, 'color'>): boolean {
+  return contrastWithWhite(productAccent(p)) >= MIN_CTA_CONTRAST
+}
+
+// The first letter of the name, upper-cased, for a tile without an icon.
+export function productInitials(name: string): string {
+  const first = [...name.trim()][0]
+  return first ? first.toUpperCase() : ''
 }
