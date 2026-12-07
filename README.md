@@ -118,7 +118,7 @@ This variable is read at runtime, so set it on the container:
 
 ## Hosted by Flux content
 
-When Kadscan runs as an explorer hosted by Flux, it can show a banner and a short list of articles supplied by a content feed. The feature is **off by default**: with `HOSTED_BY_FLUX` unset, the server never fetches the feed and no extra markup is rendered.
+When Kadscan runs as an explorer hosted by Flux, it can show a banner, a short list of articles and a strip of Flux ecosystem products supplied by a content feed. The feature is **off by default**: with `HOSTED_BY_FLUX` unset, the server never fetches the feed and no extra markup is rendered.
 
 These variables are read at runtime, so set them on the container, not at build time:
 
@@ -129,6 +129,8 @@ These variables are read at runtime, so set them on the container, not at build 
 | `EXPLORER_CONTENT_CACHE` | no | File path where the last good feed is saved, so content survives a restart while the feed is unreachable. The directory is not created for you; it must exist and be writable by the `node` user. |
 
 The feed is fetched at start-up and then every 5 minutes. If it cannot be fetched, the last good content keeps being shown (from memory or the cache file); content older than 24 hours is hidden, and with no good content yet the sections are simply absent. Content refreshes on page load.
+
+The home page shows up to six products from the feed under "Flux ecosystem products", between the stats panel and the recent blocks and transactions, in one strip that scrolls sideways (four tiles fit on desktop). A feed with more than six products is rejected as a whole, like any other invalid feed. A product without a name is skipped, an invalid color falls back to Flux blue, and the call to action is filled with white text only when that text reaches a 4.5:1 contrast on the product color.
 
 ```bash
 docker run -d --name kadscan -p 3000:3000 \
