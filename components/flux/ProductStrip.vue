@@ -27,15 +27,13 @@ onMounted(() => {
 </script>
 
 <template>
-  <section
+  <div
     v-if="tiles.length"
     ref="root"
-    aria-labelledby="flux-products-title"
     class="bg-surface-primary border border-line-default rounded-xl shadow-[0_0_20px_rgba(255,255,255,0.0625)] mb-4"
   >
     <div class="p-4 pb-0">
       <h2
-        id="flux-products-title"
         class="text-[15px] font-semibold text-font-primary"
       >
         Flux ecosystem products
@@ -87,7 +85,7 @@ onMounted(() => {
         <span class="sr-only"> (opens in a new tab)</span>
       </a>
     </div>
-  </section>
+  </div>
 </template>
 
 <style scoped>

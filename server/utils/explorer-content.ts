@@ -55,7 +55,7 @@ export const MAX_CAMPAIGNS = 8
 export const MAX_ARTICLES = 6
 export const VISIBLE_ARTICLES = 3
 export const MAX_AGE_MS = 24 * 60 * 60 * 1000
-// The feed may serve six products; a feed with more is rejected, as in the reference.
+// The feed may serve six products; with more, the first six valid ones are kept and the rest ignored.
 export const MAX_PRODUCTS = 6
 // Tiles that fit side by side on desktop; more make the strip scroll with the next one peeking in.
 export const VISIBLE_PRODUCTS = 4
@@ -190,9 +190,9 @@ function parseProduct(raw: unknown): Product | 'skip' | null {
 
   const out: Product = { id, name: label, tagline, targetUrl: target, ctaLabel: cta || DEFAULT_PRODUCT_CTA }
   if (raw.iconUrl !== undefined && raw.iconUrl !== null && raw.iconUrl !== '') {
+    // An invalid icon is dropped and the product stays (the tile shows initials).
     const icon = safeUrl(raw.iconUrl)
-    if (!icon) return null
-    out.iconUrl = icon
+    if (icon) out.iconUrl = icon
   }
   // An invalid color is dropped and the product stays.
   if (typeof raw.color === 'string' && HEX_COLOR.test(raw.color)) out.color = raw.color
@@ -213,8 +213,6 @@ export function parseFeed(body: string, slug: string, now: Date): Snapshot | nul
   const articlesRaw = data.articles ?? []
   const productsRaw = data.products ?? []
   if (!Array.isArray(campaignsRaw) || !Array.isArray(articlesRaw) || !Array.isArray(productsRaw)) return null
-  // The reference rejects a feed with more than six products rather than picking six of them.
-  if (productsRaw.length > MAX_PRODUCTS) return null
 
   const wanted = slug.toLowerCase()
   const campaigns: Campaign[] = []
@@ -229,11 +227,21 @@ export function parseFeed(body: string, slug: string, now: Date): Snapshot | nul
     const a = parseArticle(raw)
     if (a) articles.push(a)
   }
+  // The first six valid products in feed order; a repeated id keeps its first product.
   const products: Product[] = []
+  const seen = new Set<string>()
+  let overflow = false
   for (const raw of productsRaw) {
     const p = parseProduct(raw)
-    if (p && p !== 'skip') products.push(p)
+    if (!p || p === 'skip' || seen.has(p.id)) continue
+    if (products.length === MAX_PRODUCTS) {
+      overflow = true
+      break
+    }
+    seen.add(p.id)
+    products.push(p)
   }
+  if (overflow) console.warn(`[explorer-content] feed has more than ${MAX_PRODUCTS} products, ignoring the extra ones`)
   return { fetchedAt: now.toISOString(), campaigns, articles, products }
 }
 

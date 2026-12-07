@@ -47,12 +47,30 @@ test('products that is not an array rejects the feed', () => {
   assert.equal(parse('x'), null)
 })
 
-test('more than six products rejects the whole feed, six are fine', () => {
+test('more than six products keeps the first six and the rest of the feed', (t) => {
+  const warn = t.mock.method(console, 'warn', () => {})
   const six = Array.from({ length: 6 }, (_, i) => product({ id: `p${i}` }))
   assert.equal(products(six)?.length, 6)
-  assert.equal(parse([...six, product({ id: 'p6' })]), null)
-  // Nameless entries still count toward the limit, as in the reference.
-  assert.equal(parse([...six, product({ id: 'p6', name: '' })]), null)
+  assert.equal(warn.mock.callCount(), 0)
+  const body = JSON.stringify({
+    version: 1,
+    campaigns: [{ id: 'c', placement: 'hero', title: 'T', description: 'D', imageUrl: 'https://example.com/i.png', targetUrl: 'https://example.com' }],
+    articles: [{ id: 'a1', source: 'zelcore', title: 'Article', url: 'https://example.com/a' }],
+    products: [...six, product({ id: 'p6' })],
+  })
+  const snap = parseFeed(body, 'kda', NOW)
+  assert.deepEqual(snap?.products.map((p) => p.id), ['p0', 'p1', 'p2', 'p3', 'p4', 'p5'])
+  assert.equal(snap?.articles.length, 1)
+  assert.equal(snap?.campaigns.length, 1)
+  assert.equal(warn.mock.callCount(), 1)
+  // Nameless and invalid entries take no slot.
+  const mixed = products([product({ id: 'x', name: '' }), product({ id: 'bad!' }), ...six, product({ id: 'p6' })])
+  assert.deepEqual(mixed?.map((p) => p.id), ['p0', 'p1', 'p2', 'p3', 'p4', 'p5'])
+})
+
+test('duplicate ids keep the first product', () => {
+  const list = products([product({ id: 'a', name: 'First' }), product({ id: 'b' }), product({ id: 'a', name: 'Second' })])
+  assert.deepEqual(list?.map((p) => [p.id, p.name]), [['a', 'First'], ['b', 'Zelcore']])
 })
 
 test('a product without a name is skipped and takes no slot', () => {
@@ -92,8 +110,12 @@ test('target and icon URLs must be plain https', () => {
   for (const targetUrl of ['http://example.com', 'javascript:alert(1)', 'https://u:p@example.com', '', undefined]) {
     assert.deepEqual(products([product({ targetUrl })]), [], String(targetUrl))
   }
-  assert.deepEqual(products([product({ iconUrl: 'http://example.com/i.png' })]), [])
-  assert.deepEqual(products([product({ iconUrl: 'data:image/png;base64,AA' })]), [])
+  // An invalid icon drops only the icon: the product stays and the tile shows initials.
+  for (const iconUrl of ['http://example.com/i.png', 'data:image/png;base64,AA', 'https://u:p@example.com/i.png']) {
+    const list = products([product({ iconUrl })])
+    assert.equal(list?.length, 1, iconUrl)
+    assert.equal(list?.[0].iconUrl, undefined, iconUrl)
+  }
   for (const iconUrl of [undefined, null, '']) {
     const [p] = products([product({ iconUrl })]) ?? []
     assert.equal(p.iconUrl, undefined)

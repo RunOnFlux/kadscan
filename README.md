@@ -130,7 +130,7 @@ These variables are read at runtime, so set them on the container, not at build 
 
 The feed is fetched at start-up and then every 5 minutes. If it cannot be fetched, the last good content keeps being shown (from memory or the cache file); content older than 24 hours is hidden, and with no good content yet the sections are simply absent. Content refreshes on page load.
 
-The home page shows up to six products from the feed under "Flux ecosystem products", between the stats panel and the recent blocks and transactions, in one strip that scrolls sideways (four tiles fit on desktop). A feed with more than six products is rejected as a whole, like any other invalid feed. A product without a name is skipped, an invalid color falls back to Flux blue, and the call to action is filled with white text only when that text reaches a 4.5:1 contrast on the product color.
+The home page shows up to six products from the feed under "Flux ecosystem products", between the stats panel and the recent blocks and transactions, in one strip that scrolls sideways (four tiles fit on desktop). If a feed has more than six valid products, the first six in feed order are kept and a warning is logged; the banner and articles are unaffected. A product with an invalid icon URL shows initials instead, and a repeated product id keeps only the first. A product without a name is skipped, an invalid color falls back to Flux blue, and the call to action is filled with white text only when that text reaches a 4.5:1 contrast on the product color.
 
 ```bash
 docker run -d --name kadscan -p 3000:3000 \
